@@ -1,0 +1,37 @@
+# asql-lob-developer:
+#   roles:
+#     - MS_ServerStateReader
+#     - MS_DefinitionReader
+
+# asql-lob-support:
+#   roles:
+#     - MS_ServerStateReader
+#     - MS_DefinitionReader
+
+# asql-base-dba:
+#   roles:
+#     - MS_ServerStateReader
+#     - MS_DefinitionReader
+#     - MS_DatabaseConnector
+
+asql-base-dba:
+  roles:
+    - dbmanager
+
+# asql-base-rpt:
+#   roles:
+#     - MS_ServerStateReader
+#     - MS_DefinitionReader
+
+# asql-base-rpt:
+#   roles:
+#     - MS_ServerStateReader
+#     - MS_DefinitionReader
+
+# asql-base-autoadmin:
+#   roles:
+#     - MS_DatabaseManager
+#     - MS_DatabaseConnector
+#     - MS_ServerStateManager
+#     - MS_DefinitionReader
+#     - MS_LoginManager

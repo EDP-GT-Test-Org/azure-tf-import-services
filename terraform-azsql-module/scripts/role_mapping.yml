@@ -1,0 +1,27 @@
+asql-lob-developer:
+  roles:
+    - db_datareader
+    - db_datawriter
+
+# lob support = data reader + view database state only
+asql-lob-support:
+  roles:
+    - db_datareader
+    #- db_datawriter
+  permissions:
+    - VIEW DATABASE STATE
+asql-db-write:
+  roles:
+    - db_datawriter
+asql-db-read:
+  roles:
+    - db_datareader
+asql-base-dba:
+  roles:
+    - db_owner
+asql-base-rpt:
+  roles:
+    - db_datareader
+asql-base-autoadmin:
+  roles:
+    - db_owner

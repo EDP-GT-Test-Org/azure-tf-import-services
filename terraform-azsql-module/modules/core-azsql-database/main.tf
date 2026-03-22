@@ -107,6 +107,17 @@ resource "azurerm_mssql_database" "this" {
       condition     = var.restore_database == null ? true : length(local.valid_dropped_db_ids) > 0
       error_message = "Dropped Database does not exist on server ${data.azurerm_mssql_server.this.name}"
     }
+    # create_mode, creation_source_database_id and related restore fields are write-only at creation
+    # time and are not returned by the Azure GET response. Ignoring changes prevents a ForceNew
+    # (destroy + recreate) diff after `terraform import` is used to onboard an existing database,
+    # including geo-replicated secondaries (create_mode = "OnlineSecondary").
+    ignore_changes = [
+      create_mode,
+      creation_source_database_id,
+      restore_point_in_time,
+      recover_database_id,
+      restore_dropped_database_id,
+    ]
   }
 
   name                        = local.full_dbname

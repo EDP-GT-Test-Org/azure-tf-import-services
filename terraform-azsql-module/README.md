@@ -225,3 +225,148 @@ failover_groups = null
 # By default no failover
 failover = null
 #################################
+```
+
+---
+
+## Importing Geo-Replicated SQL Servers with BYOK
+
+When migrating Azure SQL resources to Terraform Cloud where:
+
+- **BYOK (Bring Your Own Key / Transparent Data Encryption with CMK)** is enabled on the primary server
+- **Geo-replication** is configured (primary + secondary server in different regions), using either a **Failover Group** or an **Active Geo-Replication** secondary database (`create_mode = "OnlineSecondary"`)
+- The **same BYOK key** is shared between primary and secondary servers (copied from primary to secondary via `azapi_resource_action.update_azurekey`)
+
+You must follow the sequence below. Importing in the wrong order will cause Terraform to detect spurious diffs (especially `create_mode` and `creation_source_database_id` which are write-only at creation time) and may attempt to destroy and recreate the secondary database.
+
+### Prerequisites
+
+Before running any `terraform import` commands:
+
+1. Ensure both the primary and secondary SQL servers already exist in Azure with BYOK enabled and the key already copied.
+2. Ensure you are authenticated (`az login`) and have the correct subscription context (`az account set --subscription <id>`).
+3. Confirm the secondary server has the BYOK key assigned: `az sql server tde-key show --server <secondary-server-name> --resource-group <secondary-rg>`.
+4. Run `terraform init` in each workspace before importing.
+
+### Import Sequence
+
+**Step 1 — Import the Primary SQL Server workspace** (the workspace that owns `byok_secondary_servers`)
+
+Run these commands in the **primary server workspace** (in order):
+
+```bash
+# 1a. Resource group (only if created by this module; skip if pre-existing)
+terraform import 'azurerm_resource_group.this[0]' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>
+
+# 1b. User Assigned Identity for BYOK (primary server)
+terraform import 'azurerm_user_assigned_identity.this[0]' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uaid-<PRIMARY_SERVER_NAME>
+
+# 1c. Primary SQL Server
+terraform import 'azurerm_mssql_server.this' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Sql/servers/<PRIMARY_SERVER_NAME>
+
+# 1d. Private Endpoint for primary SQL Server
+terraform import 'azurerm_private_endpoint.this' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Network/privateEndpoints/<PRIMARY_SERVER_NAME>-pep
+
+# 1e. Extended Auditing Policy for primary SQL Server
+terraform import 'azurerm_mssql_server_extended_auditing_policy.this' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Sql/servers/<PRIMARY_SERVER_NAME>/extendedAuditingSettings/default
+
+# 1f. Diagnostic settings for primary SQL Server (master database)
+terraform import 'azurerm_monitor_diagnostic_setting.this' \
+  "/subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Sql/servers/<PRIMARY_SERVER_NAME>/databases/master|AZSQL_Audit"
+
+# 1g. BYOK key-copy action (copies primary BYOK key to secondary server).
+#     Import using the secondary server's full resource ID.
+#     This action is idempotent (PUT); it will safely re-run on subsequent applies.
+terraform import 'azapi_resource_action.update_azurekey[0]' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Sql/servers/<SECONDARY_SERVER_NAME>
+
+# 1h. Failover Group (must be imported AFTER both primary and secondary servers
+#     are present in Azure — import here once primary workspace is fully imported)
+terraform import 'azurerm_mssql_failover_group.fg[0]' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Sql/servers/<PRIMARY_SERVER_NAME>/failoverGroups/<FAILOVER_GROUP_NAME>
+```
+
+**Step 2 — Import the Secondary SQL Server workspace**
+
+The secondary server is managed by a **separate workspace** using the same `core-azsql-server` module but with `byok_secondary_servers = null` and the BYOK key already present from Step 1g.
+
+```bash
+# 2a. Resource group for secondary server
+terraform import 'azurerm_resource_group.this[0]' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>
+
+# 2b. User Assigned Identity for BYOK (secondary server)
+terraform import 'azurerm_user_assigned_identity.this[0]' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/uaid-<SECONDARY_SERVER_NAME>
+
+# 2c. Secondary SQL Server
+#     NOTE: The TDE key is already set on the secondary server (copied in Step 1g).
+#     The azurerm provider will read the transparent_data_encryption_key_vault_key_id
+#     from Azure automatically during import.
+terraform import 'azurerm_mssql_server.this' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Sql/servers/<SECONDARY_SERVER_NAME>
+
+# 2d. Private Endpoint for secondary SQL Server
+terraform import 'azurerm_private_endpoint.this' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Network/privateEndpoints/<SECONDARY_SERVER_NAME>-pep
+
+# 2e. Extended Auditing Policy for secondary SQL Server
+terraform import 'azurerm_mssql_server_extended_auditing_policy.this' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Sql/servers/<SECONDARY_SERVER_NAME>/extendedAuditingSettings/default
+
+# 2f. Diagnostic settings for secondary SQL Server
+terraform import 'azurerm_monitor_diagnostic_setting.this' \
+  "/subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Sql/servers/<SECONDARY_SERVER_NAME>/databases/master|AZSQL_Audit"
+```
+
+**Step 3 — Import the Primary Database workspace**
+
+```bash
+# 3a. Primary database (create_mode = "Default")
+terraform import 'azurerm_mssql_database.this' \
+  /subscriptions/<PRIMARY_SUBSCRIPTION_ID>/resourceGroups/<PRIMARY_RG_NAME>/providers/Microsoft.Sql/servers/<PRIMARY_SERVER_NAME>/databases/<APPNAME>-<DBNAME>
+```
+
+**Step 4 — Import the Secondary (Geo-Replicated) Database workspace**
+
+> **Critical**: Import the primary database (Step 3) before importing the secondary database.
+> The secondary database module sets `geo_replication` which references the primary server.
+
+```bash
+# 4a. Secondary (geo-replicated) database (create_mode = "OnlineSecondary").
+#     After import, 'create_mode' and 'creation_source_database_id' are NOT returned
+#     by the Azure GET API. The lifecycle ignore_changes block in core-azsql-database
+#     prevents Terraform from detecting a ForceNew diff on these fields.
+terraform import 'azurerm_mssql_database.this' \
+  /subscriptions/<SECONDARY_SUBSCRIPTION_ID>/resourceGroups/<SECONDARY_RG_NAME>/providers/Microsoft.Sql/servers/<SECONDARY_SERVER_NAME>/databases/<APPNAME>-<DBNAME>
+```
+
+### Post-Import Verification
+
+After completing all imports, run `terraform plan` in each workspace **before** running `terraform apply`. The expected outcome for each workspace is **no planned changes** (or only harmless metadata updates such as tags).
+
+Key things to verify:
+
+| Check | Expected Outcome |
+|---|---|
+| Primary server TDE key | `transparent_data_encryption_key_vault_key_id` matches Key Vault key URI |
+| Secondary server TDE key | Same key URI as primary (copied by `update_azurekey`) |
+| `azapi_resource_action.update_azurekey` | Will re-run on next `apply` (idempotent PUT — safe) |
+| Primary database `create_mode` | No diff (ignored via `lifecycle.ignore_changes`) |
+| Secondary database `create_mode` | No diff (ignored via `lifecycle.ignore_changes`) |
+| Failover group partner server | Points to secondary server ID |
+
+### Common Import Errors
+
+| Error | Cause | Resolution |
+|---|---|---|
+| `Error: Invalid import id` for `azurerm_monitor_diagnostic_setting` | The import ID requires a pipe (`\|`) separator between resource ID and setting name | Use the format `<resource_id>\|<setting_name>` (pipe character between resource ID and diagnostic setting name) |
+| `Error: cannot import non-existent remote object` for `azapi_resource_action.update_azurekey` | Secondary server ID is wrong or the key hasn't been copied yet | Verify secondary server exists and run Step 1g manually before importing |
+| `Plan shows ForceNew for azurerm_mssql_database.this` | `create_mode` diff after import | Ensure you are using the updated `core-azsql-database` module that includes `lifecycle { ignore_changes = [create_mode, ...] }` |
+| `Plan shows replacement for azurerm_mssql_server.this` on secondary | `transparent_data_encryption_key_vault_key_id` mismatch | Verify the BYOK key URI in the secondary server's tfvars matches the key that was copied in Step 1g |
+| Secondary database import fails with dependency error | Primary database not yet imported | Always import primary database (Step 3) before secondary database (Step 4) |
